@@ -7,8 +7,11 @@
 # and any modifications thereto.  Any use, reproduction, disclosure or
 # distribution of this software and related documentation without an express
 # license agreement from NVIDIA CORPORATION is strictly prohibited.
+#
+# Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/models/radio.py
 
 import math
+from collections import namedtuple
 from collections.abc import Iterable
 from itertools import repeat
 from typing import TypeAlias
@@ -19,6 +22,10 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers import PretrainedConfig
 
+<<<<<<< HEAD
+=======
+from vllm.model_executor.layers.linear import ColumnParallelLinear
+>>>>>>> 4f6c91d05 (Add support for nemotron-parse and nemotron-parse-lite)
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.intern_vit import InternVisionEncoder
@@ -75,6 +82,10 @@ class ClsToken(nn.Module):
             self.token = None
 
         self.num_patches = self.num_tokens + self.num_registers
+    
+    def disable(self):
+        self.token = None
+        self.enabled = False
 
     def forward(self, x: torch.Tensor):
         if self.token is None:
@@ -90,12 +101,16 @@ class ClsToken(nn.Module):
         )
 
         return x
+    
+    def no_weight_decay(self):
+        return [
+            'token',
+        ]
 
 
 class ViTPatchGenerator(nn.Module):
     def __init__(
         self,
-        #  config: PretrainedConfig,
         patch_size: int,
         embed_dim: int,
         input_dims: input_dim_t,
@@ -423,23 +438,27 @@ class RadioInternVisionModel(nn.Module):
         super().__init__()
 
         self.config = config
-        self.img_size, self.grid_size, self.num_patches = self._init_img_size(
-            to_2tuple(config.patch_size), config.image_size
-        )
+        RADIOArgs = namedtuple("RADIOArgs", config.args.keys())
+        args = RADIOArgs(**config.args)
+        self.img_size = to_2tuple(config.internvit_config.image_size)
+        
         max_img_size = int(
-            round(config.max_img_size / config.patch_size) * config.patch_size
+            round(args.cpe_max_size / config.patch_size) * config.patch_size
         )
+        uq_teachers = set(t['name'] for t in args.teachers)
+
         self.patch_generator = ViTPatchGenerator(
-            config.patch_size,
-            config.hidden_size,
+            patch_size=config.patch_size,
+            embed_dim=config.internvit_config.hidden_size,
             input_dims=self.img_size,
-            max_input_dims=max_img_size,
             cls_token=True,
-            register_multiple=config.reg_tokens,
+            max_input_dims=max_img_size,
+            num_cls_tokens=len(uq_teachers) if args.cls_token_per_teacher else 1,
+            register_multiple=getattr(args, 'register_multiple', None),
         )
 
         self.encoder = InternVisionEncoder(
-            config=config,
+            config=config.internvit_config,
             quant_config=quant_config,
             num_hidden_layers_override=num_hidden_layers_override,
             num_dummy_heads=num_dummy_heads,
@@ -481,6 +500,9 @@ class RadioModel(nn.Module):
         super().__init__()
 
         self.config = config
+        RADIOArgs = namedtuple("RADIOArgs", config.args.keys())
+        args = RADIOArgs(**config.args)
+
         self.model = RadioInternVisionModel(
             config=config,
             quant_config=quant_config,
@@ -488,12 +510,20 @@ class RadioModel(nn.Module):
             num_dummy_heads=num_dummy_heads,
             prefix=prefix,
         )
+        
+        summary_idxs = torch.tensor([i for i, t in enumerate(args.teachers) if t.get("use_summary", True)])
+        if summary_idxs.numel() > 0:
+            self.register_buffer('summary_idxs', summary_idxs)
+        else:
+            self.summary_idxs = None
 
     def forward(
         self,
         pixel_values: torch.Tensor | None = None,
         pixel_embeds: torch.Tensor | None = None,
     ) -> torch.FloatTensor:
+
+        # pixel_values = self.input_conditioner(pixel_values)
         y = self.model(pixel_values)
         return self._extract_final(y)
 
@@ -514,8 +544,8 @@ class RadioModel(nn.Module):
             sub = name[len("radio_model.") :]  # drop "radio_model." prefix
 
             # Skip buffers not used in vLLM
-            if sub in {"summary_idxs"}:
-                continue
+            # if sub in {"summary_idxs"}:
+            #     continue
             if sub.startswith("input_conditioner."):
                 # we normalize in the input processor,
                 # based on norm and std values from the config
@@ -550,6 +580,11 @@ class RadioModel(nn.Module):
         # Remove CLS + REGISTERS tokens
         patch_gen = getattr(self.model, "patch_generator", None)
         if patch_gen is not None:
+            all_summary = y[:, : patch_gen.num_cls_tokens]
+            if self.summary_idxs is not None:
+                bb_summary = all_summary[:, self.summary_idxs]
+            else:
+                bb_summary = all_summary
             all_feat = y[:, patch_gen.num_skip :]
 
-        return all_feat
+        return bb_summary.flatten(1), all_feat
